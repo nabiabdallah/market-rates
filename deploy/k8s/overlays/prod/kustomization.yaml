@@ -6,9 +6,11 @@ kind: Kustomization
 namespace: market-rates-prod
 resources:
   - ../../base
+# One copy: on the single-node test cluster more copies add no availability, only reserved capacity, and a
+# rolling update starts the new pod before it stops the old one (claude-factory ADR 0034, amendment of 2026-12-01).
 replicas:
   - name: market-rates
-    count: 3
+    count: 1
 # Trace sampling and the environment name on every span (ADR 0014).
 patches:
   - target:

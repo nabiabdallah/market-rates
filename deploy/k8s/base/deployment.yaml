@@ -46,10 +46,12 @@ spec:
             - secretRef:
                 name: market-rates-db
                 optional: true
+          # Sized for the shared test cluster (claude-factory ADR 0034, amendment of 2026-12-01; java-pipeline 0.23.2):
+          # the scheduler reserves the requests; no CPU limit, so startup may burst. The JVM's heap is 75% of the limit.
           resources:
             requests:
-              cpu: 250m
-              memory: 512Mi
+              cpu: 100m
+              memory: 384Mi
             limits:
               memory: 768Mi
           startupProbe:
