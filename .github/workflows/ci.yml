@@ -113,7 +113,7 @@ jobs:
     needs: verify
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -150,6 +150,10 @@ jobs:
           image=$(jq -r .image target/jib-image.json | sed 's/:[^/]*$//')
           ref="$image@$(cat target/jib-image.digest)"
           echo "$REGISTRY_TOKEN" | cosign login ghcr.io --username "${{ github.actor }}" --password-stdin
-          cosign sign --yes --recursive "$ref"
-          cosign attest --yes --type cyclonedx --predicate target/classes/META-INF/sbom/application.cdx.json "$ref"
+          # Sigstore's public log (Rekor) fails now and then (HTTP 500), and cosign gives up after two quick tries.
+          # Try five times over about 8 minutes before failing the job. A second signature on the same digest is harmless.
+          retry() { local wait=30 try; for try in 1 2 3 4 5; do "$@" && return 0; ((try < 5)) || break
+            echo "::warning::$1 $2 failed (try $try of 5), next try in ${wait}s"; sleep "$wait"; wait=$((wait * 2)); done; return 1; }
+          retry cosign sign --yes --recursive "$ref"
+          retry cosign attest --yes --type cyclonedx --predicate target/classes/META-INF/sbom/application.cdx.json "$ref"
           echo "Signed $ref" >> "$GITHUB_STEP_SUMMARY"
