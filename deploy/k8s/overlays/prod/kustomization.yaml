@@ -6,6 +6,7 @@ kind: Kustomization
 namespace: market-rates-prod
 resources:
   - ../../base
+  - ingress.yaml
 replicas:
   - name: market-rates
     count: 3
