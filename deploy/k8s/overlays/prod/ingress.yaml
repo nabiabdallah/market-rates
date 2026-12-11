@@ -1,0 +1,21 @@
+# One site on prod, market-rates.localhost: market-rates-web serves /, market-rates serves /api. Each
+# app holds its own half in its own namespace; the cluster's ingress controller (claude-factory's
+# cluster/flux/ingress.yaml, ADR 0034) joins them, so the browser sees one origin. This half: /api only (not /actuator).
+# Open it: sudo k3s kubectl -n ingress port-forward svc/traefik 8080:80, then http://market-rates.localhost:8080
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: market-rates
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: market-rates.localhost
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: market-rates
+                port:
+                  name: http
