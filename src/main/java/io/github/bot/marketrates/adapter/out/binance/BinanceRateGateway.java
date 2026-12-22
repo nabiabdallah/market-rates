@@ -27,8 +27,8 @@ import tools.jackson.databind.json.JsonMapper;
  * and whether the answer carries a quote time.  One sequential request per symbol, so a symbol Binance does not list
  * (HTTP 400) cannot break the others. Worst-case poll time is assets x (connect + read timeout).
  *
- * <p>Logs carry the provider name and the HTTP status or exception class only: never the URL (query string),
- * the response body or an exception message, which for client exceptions embed both.
+ * <p>Logs carry the provider name, the asset id and the HTTP status or exception class only: never the URL
+ * (query string), the response body or an exception message, which for client exceptions embed both.
  *
  * <p>The same holds for telemetry. RestClient records its own exception on its observation the moment a call
  * fails, and that message is the full URL with the symbol; a tracing handler exports it at once, before any
@@ -113,7 +113,7 @@ public class BinanceRateGateway implements RateGateway {
     public Map<String, ProviderQuote> fetch(List<Asset> assets) {
         var quotes = new HashMap<String, ProviderQuote>();
         for (Asset asset : assets) {
-            var fetched = fetchOne(asset.symbol());
+            var fetched = fetchOne(asset);
             if (fetched.price() != null) {
                 quotes.put(asset.symbol(), new ProviderQuote(fetched.price(), fetched.quoteTime()));
             }
@@ -161,7 +161,7 @@ public class BinanceRateGateway implements RateGateway {
         return Instant.ofEpochMilli(time.longValue());
     }
 
-    private Fetched fetchOne(String symbol) {
+    private Fetched fetchOne(Asset asset) {
         var observation = Observation.createNotStarted(OBSERVATION, observations)
                 .lowCardinalityKeyValue("provider", provider)
                 .lowCardinalityKeyValue("uri", ticker)
@@ -169,28 +169,29 @@ public class BinanceRateGateway implements RateGateway {
         var outcome = "SUCCESS";
         try {
             var json = client.get()
-                    .uri(ticker + "?symbol={symbol}", symbol)
+                    .uri(ticker + "?symbol={symbol}", asset.symbol())
                     .retrieve()
                     .body(String.class);
             var object = objectOf(json);
             var price = priceOf(object);
             if (price == null) {
                 outcome = "NO_PRICE";
-                log.warn("Provider returned no price provider={}", provider);
+                log.warn("Provider returned no price provider={} asset={}", provider, asset.id());
                 return Fetched.NOTHING;
             }
             return new Fetched(price, quoteTimeOf(object), false);
         } catch (ProviderHttpException e) {
             outcome = "HTTP_ERROR";
             observation.error(new ProviderCallError("HTTP " + e.status()));
-            log.warn("Provider request failed provider={} status={}", provider, e.status());
+            log.warn("Provider request failed provider={} asset={} status={}", provider, asset.id(), e.status());
             return new Fetched(null, null, e.status() == 429 || e.status() == 418);
         } catch (RuntimeException e) {
             outcome = "IO_ERROR";
             observation.error(new ProviderCallError(e.getClass().getSimpleName()));
             log.warn(
-                    "Provider request failed provider={} error={}",
+                    "Provider request failed provider={} asset={} error={}",
                     provider,
+                    asset.id(),
                     e.getClass().getSimpleName());
             return Fetched.NOTHING;
         } finally {

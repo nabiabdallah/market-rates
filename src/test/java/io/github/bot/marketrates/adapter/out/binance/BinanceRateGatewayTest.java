@@ -47,7 +47,7 @@ class BinanceRateGatewayTest {
     private final Asset qnt = asset("qnt-usdt", "QNTUSDT");
 
     private static Asset asset(String id, String symbol) {
-        return new Asset(id, id, AssetKind.CRYPTO, "binance", symbol, "USDT", 8, RoundingMode.HALF_EVEN);
+        return new Asset(id, "Name of " + id, AssetKind.CRYPTO, "binance", symbol, "USDT", 8, RoundingMode.HALF_EVEN);
     }
 
     @BeforeEach
@@ -412,6 +412,101 @@ class BinanceRateGatewayTest {
         };
 
         assertThat(gateway().fetch(List.of(btc, eth))).containsOnlyKeys("ETHUSDT");
+    }
+
+    // Spec 0003 criterion 1
+    @Test
+    void an_http_error_warning_names_the_provider_the_asset_and_the_status() {
+        handler = ex -> respond(ex, 503, "{\"msg\":\"" + BODY_TEXT + "\"}");
+
+        try (var logs = LogCapture.start()) {
+            assertThatThrownBy(() -> gateway().fetch(List.of(btc))).isInstanceOf(RateProviderException.class);
+
+            assertThat(logs.warnText()).contains("provider=binance asset=btc-usdt status=503");
+            assertNoLeak(logs.text());
+        }
+    }
+
+    // Spec 0003 criterion 2
+    @Test
+    void an_exception_warning_names_the_provider_the_asset_and_the_exception_class() {
+        handler = ex -> {
+            try {
+                releaseSlow.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            respond(ex, 200, priceBody(symbolOf(ex), "1"));
+        };
+        var gateway = gateway(ObservationRegistry.NOOP, Duration.ofSeconds(1), Duration.ofMillis(300));
+
+        try (var logs = LogCapture.start()) {
+            assertThatThrownBy(() -> gateway.fetch(List.of(btc))).isInstanceOf(RateProviderException.class);
+
+            assertThat(logs.warnText()).containsPattern("provider=binance asset=btc-usdt error=\\w+Exception");
+            assertNoLeak(logs.text());
+        }
+    }
+
+    // Spec 0003 criterion 3
+    @Test
+    void a_no_price_warning_names_the_asset_for_each_kind_of_unusable_price() {
+        var bodies = List.of(
+                "{\"symbol\":\"X\"}",
+                "{\"symbol\":\"X\",\"price\":5}",
+                "{\"symbol\":\"X\",\"price\":\"not-a-number-xyz\"}",
+                "{\"symbol\":\"X\",\"price\":\"0\"}");
+        for (var body : bodies) {
+            handler = ex -> respond(ex, 200, body);
+
+            try (var logs = LogCapture.start()) {
+                assertThatThrownBy(() -> gateway().fetch(List.of(btc))).isInstanceOf(RateProviderException.class);
+
+                assertThat(logs.warnText()).contains("provider=binance asset=btc-usdt");
+                assertThat(logs.text()).doesNotContain("not-a-number-xyz");
+                assertNoLeak(logs.text());
+            }
+        }
+    }
+
+    // Spec 0003 criterion 4
+    @Test
+    void only_the_failing_asset_is_named() {
+        handler = ex -> {
+            if (symbolOf(ex).equals("ETHUSDT")) {
+                respond(ex, 500, "{}");
+            } else {
+                respond(ex, 200, priceBody(symbolOf(ex), "7"));
+            }
+        };
+
+        try (var logs = LogCapture.start()) {
+            gateway().fetch(List.of(btc, eth));
+
+            assertThat(logs.warnText()).contains("asset=eth-usdt");
+            assertThat(logs.text()).doesNotContain("btc-usdt");
+        }
+    }
+
+    // Spec 0003 criteria 5, 6: the asset id is a log field only; poll-level lines stay without an asset.
+    @Test
+    void the_asset_id_is_not_an_observation_tag_and_the_rate_limit_line_names_no_asset() {
+        handler = ex -> respond(ex, 429, "{}");
+        var recorded = new Recorded();
+
+        try (var logs = LogCapture.start()) {
+            assertThatThrownBy(() -> gateway(registry(recorded), Duration.ofSeconds(1), Duration.ofSeconds(2))
+                            .fetch(List.of(btc, eth)))
+                    .isInstanceOf(RateProviderException.class);
+
+            assertThat(logs.warnText())
+                    .containsPattern("rest of this poll is skipped provider=binance(?! asset=)")
+                    .contains("provider=binance asset=btc-usdt status=429");
+        }
+        assertThat(recorded.keyValues).hasSize(1).allSatisfy(kv -> {
+            assertThat(kv).containsOnlyKeys("provider", "uri", "outcome");
+            assertThat(kv.values()).noneMatch(v -> v.contains("btc-usdt") || v.contains("eth-usdt"));
+        });
     }
 
     private static void assertNoLeak(String logs) {

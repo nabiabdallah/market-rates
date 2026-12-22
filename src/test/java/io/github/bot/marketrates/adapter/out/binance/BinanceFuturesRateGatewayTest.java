@@ -51,7 +51,7 @@ class BinanceFuturesRateGatewayTest {
     private final Asset spy = asset("spy-usdt", "SPYUSDT", AssetKind.INDEX);
 
     private static Asset asset(String id, String symbol, AssetKind kind) {
-        return new Asset(id, id, kind, "binance-futures", symbol, "USDT", 2, RoundingMode.HALF_EVEN);
+        return new Asset(id, "Name of " + id, kind, "binance-futures", symbol, "USDT", 2, RoundingMode.HALF_EVEN);
     }
 
     @BeforeEach
@@ -357,7 +357,7 @@ class BinanceFuturesRateGatewayTest {
                     .doesNotContain(BODY_TEXT);
 
             assertNoLeak(logs.text());
-            assertThat(logs.warnText()).contains("binance-futures").contains("503");
+            assertThat(logs.warnText()).contains("provider=binance-futures asset=xau-usdt status=503");
         }
     }
 
