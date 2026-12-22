@@ -1,6 +1,6 @@
 # Spec: Name the failing asset in rate-polling failure logs
 
-- Status: Draft
+- Status: Approved
 - Owner: repository owner (issue #26)
 - Related ADRs: 0002 (in-memory polled rates, "No leaks" rule). Builds on specs 0001 and 0002 (Approved, not edited).
 
@@ -70,6 +70,6 @@ No schema or contract change. Log-parsing rules or alerts that match the exact o
 - Log volume is unchanged: no line is added.
 
 ## Open questions
-- Should the two poll-level lines (rate limiting skip, whole-poll "Rate poll failed") also name an asset?
+- Should the two poll-level lines (rate limiting skip, whole-poll "Rate poll failed") also name an asset? No
   Recommended: no. The first applies to the rest of the poll and the second to all assets of the provider, so
   a single asset id would mislead; the per-asset lines already name each asset that failed (criteria 1-3).
