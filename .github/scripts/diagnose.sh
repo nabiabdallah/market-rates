@@ -3,6 +3,8 @@
 # reported as failed, or CI failing on main. Run by .github/workflows/factory-diagnose.yml, one phase per job:
 #   collect  no Claude: is it diagnosed (not paused, not seen before, under the daily cap), and the evidence: what
 #            failed, the log or the status, what changed since the last good run. Writes $state/evidence/.
+#   source   in a checkout of the default branch with its history: SHA must be on it; adds it as a worktree in
+#            SRC_DIR (data for the diagnosis, never run).
 #   tools    installs the Claude Code CLI version factory-run.sh pins.
 #   agent    the Claude credential only: a read-only diagnosis (Read, Grep, Glob) of the evidence and a checkout of
 #            the commit, which nothing runs. Writes $state/out/: diagnosis.md, class, and spec.md for a code defect.
@@ -99,6 +101,11 @@ case "${1:-}" in
       *) die "KIND must be deploy or ci" ;;
     esac
 
+    # Only commits on the default branch are diagnosed: a status can be set on any commit, but only main's are trusted.
+    default="${DEFAULT_BRANCH:-main}"
+    on_main="$(gh api "repos/$repo/compare/$sha...$default" --jq .status 2>/dev/null || true)"
+    [[ "$on_main" == ahead || "$on_main" == identical ]] || die "commit $sha is not on $default ($on_main): not diagnosed"
+
     # Each failure once: a marker in the comment. At most FACTORY_DIAGNOSE_MAX_PER_DAY a day, across the repository.
     since="$(date -u -d '-30 days' +%Y-%m-%dT%H:%M:%SZ)" day="$(date -u -d '-24 hours' +%Y-%m-%dT%H:%M:%SZ)"
     gh api --paginate "repos/$repo/issues/comments?since=$since&per_page=100" \
@@ -118,6 +125,16 @@ case "${1:-}" in
     out go true
     out sha "$sha"
     say "Collected the evidence for $key"
+    ;;
+
+  source)
+    need SHA SRC_DIR
+    [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || die "unexpected commit '$SHA'"
+    default="${DEFAULT_BRANCH:-main}"
+    git rev-parse --verify --quiet "origin/$default" >/dev/null || die "no origin/$default here: check out the default branch with its history"
+    git merge-base --is-ancestor "$SHA" "origin/$default" 2>/dev/null || die "commit $SHA is not on $default: not diagnosed"
+    rm -rf "$SRC_DIR"
+    git worktree add --quiet --detach "$SRC_DIR" "$SHA" || die "could not check out $SHA"
     ;;
 
   tools)
@@ -213,8 +230,20 @@ Your last line must be exactly: CLASS: <class>"
     fi
     [[ "$issue" =~ ^[0-9]+$ ]] || die "unexpected issue '$issue'"
 
-    spec_line=""
-    if [[ "$class" == code && -s "$h/spec.md" ]]; then
+    # The comment with the marker goes first: if anything after it fails, the failure still counts as diagnosed,
+    # and no replay opens a second draft spec.
+    draft=0; [[ "$class" == code && -s "$h/spec.md" ]] && draft=1
+    {
+      printf '<!-- %s key="%s" -->\n## Diagnosis (advisory): %s\n\n' "$marker" "$key" "$class"
+      neutral < "$h/diagnosis.md"
+      printf '\n\n'
+      (( draft == 0 )) || printf 'A draft spec for the fix follows in the next comment.\n\n'
+      printf '<sub>By the factory (claude-factory ADR 0039), read-only, from [this run](%s). It changes nothing: you decide.</sub>\n' "$run"
+    } > "$state/comment.md"
+    url="$(gh api "repos/$repo/issues/$issue/comments" -F body=@"$state/comment.md" --jq .html_url)" \
+      || die "could not comment on issue #$issue"
+    say "Diagnosis ($class) posted: $url"
+    if (( draft == 1 )); then
       label factory:draft d4c5f9 "A draft spec from a diagnosis: add factory:spec to build it"
       spec_title="$(sed -n 's/^# //p' "$h/spec.md" | head -n 1 | tr -cd 'A-Za-z0-9 ,.:()_-' | cut -c1-80)"
       { neutral < "$h/spec.md"
@@ -224,19 +253,12 @@ Your last line must be exactly: CLASS: <class>"
       } > "$state/spec-issue.md"
       spec_issue="$(gh api "repos/$repo/issues" -f title="Draft spec: ${spec_title:-fix from the diagnosis on #$issue}" \
         -f "labels[]=factory:draft" -F body=@"$state/spec-issue.md" --jq .number)" || die "could not open the draft-spec issue"
-      spec_line="**Draft spec:** #$spec_issue. Add the \`factory:spec\` label there to build the fix."
+      printf '**Draft spec:** #%s. Add the `factory:spec` label there to build the fix.\n' "$spec_issue" > "$state/link.md"
+      gh api "repos/$repo/issues/$issue/comments" -F body=@"$state/link.md" --jq .html_url >/dev/null \
+        || die "opened draft spec #$spec_issue but could not link it on issue #$issue"
+      say "Draft spec opened: #$spec_issue"
     fi
-    {
-      printf '<!-- %s key="%s" -->\n## Diagnosis (advisory): %s\n\n' "$marker" "$key" "$class"
-      neutral < "$h/diagnosis.md"
-      printf '\n\n'
-      [[ -z "$spec_line" ]] || printf '%s\n\n' "$spec_line"
-      printf '<sub>By the factory (claude-factory ADR 0039), read-only, from [this run](%s). It changes nothing: you decide.</sub>\n' "$run"
-    } > "$state/comment.md"
-    url="$(gh api "repos/$repo/issues/$issue/comments" -F body=@"$state/comment.md" --jq .html_url)" \
-      || die "could not comment on issue #$issue"
-    say "Diagnosis ($class) posted: $url"
     ;;
 
-  *) die "usage: diagnose.sh collect|tools|agent|publish" ;;
+  *) die "usage: diagnose.sh collect|source|tools|agent|publish" ;;
 esac
