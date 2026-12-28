@@ -31,8 +31,12 @@ status_re='^(flux|kustomization)/[A-Za-z0-9._-]+$'
 marker='factory-diagnosis'
 # Text from logs and statuses: no colour codes, no runner timestamps, at most $1 bytes from the end.
 clean() { sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' | tail -c "$1"; }
-# Text posted on GitHub: nobody gets mentioned (a fullwidth @), and it stays under GitHub's comment limit.
-neutral() { sed 's/@/＠/g' | head -c 60000; }
+# Text posted on GitHub comes from a model that read logs: nobody gets mentioned (a fullwidth @), no HTML comment
+# survives (so it can't carry a forged marker or hide text), and it stays under GitHub's comment limit.
+neutral() { sed 's/@/＠/g; s/<!--/‹!--/g; s/-->/--›/g' | head -c 60000; }
+# Markers count only in comments this repository's workflows wrote: anyone else can type one.
+bot='github-actions[bot]'
+
 
 case "${1:-}" in
   collect)
@@ -109,10 +113,11 @@ case "${1:-}" in
     # Each failure once: a marker in the comment. At most FACTORY_DIAGNOSE_MAX_PER_DAY a day, across the repository.
     since="$(date -u -d '-30 days' +%Y-%m-%dT%H:%M:%SZ)" day="$(date -u -d '-24 hours' +%Y-%m-%dT%H:%M:%SZ)"
     gh api --paginate "repos/$repo/issues/comments?since=$since&per_page=100" \
-      --jq ".[] | select(.body | contains(\"<!-- $marker \")) | {created_at, body}" > "$state/marks.json" 2>/dev/null \
+      --jq ".[] | select(.user.login == \"$bot\" and (.body | contains(\"<!-- $marker \"))) | {created_at, body}" > "$state/marks.json" 2>/dev/null \
       || die "could not read recent comments"
-    if jq -e --arg k "<!-- $marker key=\"$key\" -->" 'select(.body | contains($k))' "$state/marks.json" 2>/dev/null | grep -q .; then
-      say "Already diagnosed: $key"; exit 0
+    # A replay by hand (FORCE=true) runs even when it was diagnosed before; it still counts toward the cap.
+    if [[ "${FORCE:-}" != true ]] && jq -e --arg k "<!-- $marker key=\"$key\" -->" 'select(.body | contains($k))' "$state/marks.json" 2>/dev/null | grep -q .; then
+      say "Already diagnosed (or tried): $key"; exit 0
     fi
     max="${FACTORY_DIAGNOSE_MAX_PER_DAY:-3}"
     [[ "$max" =~ ^[0-9]+$ ]] || die "FACTORY_DIAGNOSE_MAX_PER_DAY must be a number"
@@ -198,11 +203,19 @@ Your last line must be exactly: CLASS: <class>"
   publish)
     need GITHUB_REPOSITORY GH_TOKEN FACTORY_HANDOFF
     repo="$GITHUB_REPOSITORY" h="$FACTORY_HANDOFF"
-    [[ -s "$h/meta.json" && -s "$h/class" ]] || die "no diagnosis in $h"
-    class="$(cat "$h/class")" kind="$(jq -r .kind "$h/meta.json")" key="$(jq -r .key "$h/meta.json")"
+    [[ -s "$h/meta.json" ]] || die "no evidence in $h"
+    # No class: the agent job stopped (AGENT_RESULT says how). It still gets a marker, so the failure counts as
+    # tried and toward the daily cap: a diagnosis that keeps failing can't keep spending.
+    if [[ -s "$h/class" ]]; then class="$(cat "$h/class")"; else class=failed; fi
+    kind="$(jq -r .kind "$h/meta.json")" key="$(jq -r .key "$h/meta.json")"
     title="$(jq -r .title "$h/meta.json")" sha="$(jq -r .sha "$h/meta.json")" run="$(jq -r .run "$h/meta.json")"
     issue="$(jq -r '.issue // empty' "$h/meta.json")"
-    [[ "$class" =~ ^(code|config|transient|infrastructure|unknown)$ ]] || { say "Nothing to publish ($class)"; exit 0; }
+    [[ "$class" =~ ^(code|config|transient|infrastructure|unknown|skipped|failed)$ ]] || die "unexpected class '$class'"
+    case "$class" in
+      skipped) printf 'Not diagnosed: the subscription'"'"'s usage limit was reached. Replay it by hand later if it matters.\n' > "$h/diagnosis.md" ;;
+      failed) printf 'Not diagnosed: the diagnosis run stopped (%s). Its log is in the run below; replay it by hand if it matters.\n' \
+        "$(tr -cd 'a-z_' <<<"${AGENT_RESULT:-unknown}")" > "$h/diagnosis.md" ;;
+    esac
     [[ -s "$h/diagnosis.md" ]] || die "an empty diagnosis"
     label() { gh api "repos/$repo/labels" -f name="$1" -f color="$2" -f description="$3" >/dev/null 2>&1 || true; }
     find_issue() { # find_issue <label>: the open issue with the exact title
