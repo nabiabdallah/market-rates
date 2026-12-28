@@ -34,6 +34,16 @@ clean() { sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9
 # Text posted on GitHub comes from a model that read logs: nobody gets mentioned (a fullwidth @), no HTML comment
 # survives (so it can't carry a forged marker or hide text), and it stays under GitHub's comment limit.
 neutral() { sed 's/@/＠/g; s/<!--/‹!--/g; s/-->/--›/g' | head -c 60000; }
+# The agent's output, before anything keeps it: the credential values it runs with, and anything shaped like an
+# Anthropic key or a GitHub token, become [redacted]. A prompt injection in a log could make it read its own
+# environment; nothing it writes is posted or uploaded unredacted.
+redact() {
+  local text="$1" v
+  for v in "${CLAUDE_CODE_OAUTH_TOKEN:-}" "${ANTHROPIC_API_KEY:-}" "${GH_TOKEN:-}" "${GITHUB_TOKEN:-}"; do
+    (( ${#v} >= 8 )) && text="${text//"$v"/[redacted]}"
+  done
+  sed -E 's/sk-ant-[A-Za-z0-9_-]{8,}/[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/[redacted]/g' <<<"$text"
+}
 # Markers count only in comments this repository's workflows wrote: anyone else can type one.
 bot='github-actions[bot]'
 
@@ -153,8 +163,9 @@ case "${1:-}" in
     [[ -s "$FACTORY_HANDOFF/evidence.md" && -s "$FACTORY_HANDOFF/meta.json" ]] || die "no evidence in $FACTORY_HANDOFF"
     [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}${FACTORY_AGENT_CMD:-}" ]] \
       || die "no Claude credential: set the repository secret CLAUDE_CODE_OAUTH_TOKEN"
-    o="$state/out" cwd="$state/agent-cwd"
-    rm -rf "$o" "$cwd"; mkdir -p "$o" "$cwd"
+    # out/ is uploaded, so only the redacted diagnosis goes there; the CLI's raw output stays in raw/.
+    o="$state/out" raw="$state/raw" cwd="$state/agent-cwd"
+    rm -rf "$o" "$raw" "$cwd"; mkdir -p "$o" "$raw" "$cwd"
     cp "$FACTORY_HANDOFF/meta.json" "$o/meta.json"
     prompt="You diagnose one failure on the main branch of $GITHUB_REPOSITORY. Nobody can answer questions.
 The evidence is in $FACTORY_HANDOFF/evidence.md. The repository at the failing commit is checked out in $SRC_DIR;
@@ -182,14 +193,15 @@ Your last line must be exactly: CLASS: <class>"
     rc=0
     (cd "$cwd" && "${FACTORY_AGENT_CMD:-claude}" --print "$prompt" --add-dir "$SRC_DIR" --add-dir "$FACTORY_HANDOFF" \
       --allowedTools "Read Grep Glob" --permission-mode default --setting-sources user --strict-mcp-config \
-      --max-budget-usd "${FACTORY_DIAGNOSE_BUDGET_USD:-3}" --output-format json > "$o/agent.json" 2> "$o/agent.err") || rc=$?
-    result="$(jq -r 'select(type == "object") | .result // empty' "$o/agent.json" 2>/dev/null || true)"
+      --max-budget-usd "${FACTORY_DIAGNOSE_BUDGET_USD:-3}" --output-format json > "$raw/agent.json" 2> "$raw/agent.err") || rc=$?
+    result="$(jq -r 'select(type == "object") | .result // empty' "$raw/agent.json" 2>/dev/null || true)"
+    result="$(redact "$result")"
     # The subscription's usage limit (ADR 0030's rule): say so, post nothing as a diagnosis.
     if [[ "$result" =~ [Uu]sage\ limit|[Hh]it\ your\ limit|[Ll]imit\ reached ]] && (( ${#result} < 300 )) \
-      && { [[ $rc -ne 0 ]] || jq -e '.is_error == true' "$o/agent.json" >/dev/null 2>&1; }; then
+      && { [[ $rc -ne 0 ]] || jq -e '.is_error == true' "$raw/agent.json" >/dev/null 2>&1; }; then
       echo skipped > "$o/class"; say "Not diagnosed: the subscription's usage limit was reached"; out class skipped; exit 0
     fi
-    [[ $rc -eq 0 && -n "$result" ]] || die "the diagnosis stopped (exit $rc): $(tail -n 3 "$o/agent.err" 2>/dev/null | tr '\n' ' ')"
+    [[ $rc -eq 0 && -n "$result" ]] || die "the diagnosis stopped (exit $rc): $(redact "$(tail -n 3 "$raw/agent.err" 2>/dev/null | tr '\n' ' ')")"
     class="$(grep -E '^CLASS: (code|config|transient|infrastructure|unknown)[[:space:]]*$' <<<"$result" | tail -n 1 | awk '{print $2}' || true)"
     [[ -n "$class" ]] || class=unknown
     awk '/^<<<SPEC[[:space:]]*$/{f=1; next} /^SPEC>>>[[:space:]]*$/{f=0; next} f' <<<"$result" > "$o/spec.md"
