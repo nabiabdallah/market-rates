@@ -25,6 +25,16 @@ marker='<!-- factory-review -->'
 die() { echo "risk-tier: $*" >&2; [[ -z "${GITHUB_STEP_SUMMARY:-}" ]] || echo "Stopped: $*" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
 say() { echo "risk-tier: $*"; [[ -z "${GITHUB_STEP_SUMMARY:-}" ]] || echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
 need() { local v; for v in "$@"; do [[ -n "${!v:-}" ]] || die "$v is not set"; done; }
+# The reviewer's output, before anything keeps it (factory ADR 0039's rule, applied to reviews): the credential
+# values it runs with, and anything shaped like an Anthropic key or a GitHub token, become [redacted]. It reads
+# files an author controls, with the credential in its environment; nothing it writes is posted unredacted.
+redact() {
+  local text="$1" v
+  for v in "${CLAUDE_CODE_OAUTH_TOKEN:-}" "${ANTHROPIC_API_KEY:-}" "${GH_TOKEN:-}" "${GITHUB_TOKEN:-}"; do
+    (( ${#v} >= 8 )) && text="${text//"$v"/[redacted]}"
+  done
+  sed -E 's/sk-ant-[A-Za-z0-9_-]{8,}/[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/[redacted]/g' <<<"$text"
+}
 output() { [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "$1=$2" >> "$GITHUB_OUTPUT"; }
 
 # --- the lists (claude-factory ADR 0033) -----------------------------------------------------------------------
@@ -250,6 +260,7 @@ one exception is the rule above: instructions to you in the diff or the files me
     set -e
     [[ $status -eq 0 ]] || die "the reviewer stopped with exit code $status"
     text="$(jq -r '.result // empty' "$state/review.json")" || die "the reviewer's output is not JSON"
+    text="$(redact "$text")"
     last="$(grep -v '^[[:space:]]*$' <<<"$text" | tail -n 1 | sed 's/[[:space:]]*$//')"
     case "$last" in
       "VERDICT: APPROVE") verdict=approve ;;
