@@ -1,0 +1,156 @@
+name: Factory diagnose
+
+# A read-only diagnosis of what went red on main (claude-factory ADR 0039): a rollout Flux reported as failed, or CI
+# failing on main. Pull requests are not diagnosed (their CI is the author's), so Dependabot's never are either.
+#   collect  no Claude: is it diagnosed (FACTORY_PAUSED, once per failure, FACTORY_DIAGNOSE_MAX_PER_DAY, default 3)
+#            and the evidence (the status or the log, what changed since the last good run)
+#   agent    the Claude credential only: reads the evidence and a checkout of the commit, which nothing runs
+#   publish  the workflow's token only: posts the diagnosis on the "Deploy failed" issue, or a "CI red on main"
+#            issue; a code defect also gets a draft-spec issue (factory:draft) that starts nothing until you add
+#            factory:spec
+# By hand: replay a past failure (kind deploy with context and sha, or kind ci with run_id; issue to post there).
+# Secrets: CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY). Variables: FACTORY_PAUSED, FACTORY_DIAGNOSE_MAX_PER_DAY,
+# FACTORY_DIAGNOSE_BUDGET_USD (default 3).
+on:
+  status:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "deploy or ci"
+        required: true
+        default: ci
+      context:
+        description: "kind deploy: the status, e.g. flux/market-rates-staging"
+        required: false
+      sha:
+        description: "kind deploy: the commit Flux reported on"
+        required: false
+      run_id:
+        description: "kind ci: the failed CI run's id"
+        required: false
+      issue:
+        description: "Optional: the issue to post the diagnosis on"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: factory-diagnose-${{ github.event.sha || github.event.workflow_run.id || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'status' && (github.event.state == 'failure' || github.event.state == 'error') &&
+       (startsWith(github.event.context, 'flux/') || startsWith(github.event.context, 'kustomization/'))) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'failure' &&
+       github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the failed run's jobs and logs
+      issues: read # earlier diagnoses, so each failure is diagnosed once
+      statuses: read
+    outputs:
+      go: ${{ steps.collect.outputs.go }}
+      sha: ${{ steps.collect.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      # Event fields reach the script through the environment, never a command line; it checks each one.
+      - name: Is it diagnosed, and the evidence
+        id: collect
+        run: .github/scripts/diagnose.sh collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIND: ${{ inputs.kind || (github.event_name == 'status' && 'deploy') || 'ci' }}
+          CONTEXT: ${{ inputs.context || github.event.context }}
+          SHA: ${{ inputs.sha || github.event.sha }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+          ISSUE: ${{ inputs.issue }}
+          FACTORY_PAUSED: ${{ vars.FACTORY_PAUSED }}
+          FACTORY_DIAGNOSE_MAX_PER_DAY: ${{ vars.FACTORY_DIAGNOSE_MAX_PER_DAY }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.collect.outputs.go == 'true'
+        with:
+          name: factory-diagnose-evidence
+          path: ${{ runner.temp }}/diagnose/evidence/
+
+  agent:
+    needs: collect
+    if: needs.collect.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      # The trusted side: this script and the CLI pin come from the default branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      # The failing commit, read-only data for the diagnosis: nothing in it is run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.collect.outputs.sha }}
+          path: src
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: factory-diagnose-evidence
+          path: ${{ runner.temp }}/evidence
+
+      - name: Install the pinned Claude Code CLI
+        run: .github/scripts/diagnose.sh tools
+
+      - name: Diagnose, read-only
+        run: .github/scripts/diagnose.sh agent
+        env:
+          FACTORY_HANDOFF: ${{ runner.temp }}/evidence
+          SRC_DIR: ${{ github.workspace }}/src
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          FACTORY_DIAGNOSE_BUDGET_USD: ${{ vars.FACTORY_DIAGNOSE_BUDGET_USD }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: factory-diagnosis
+          path: ${{ runner.temp }}/diagnose/out/
+          if-no-files-found: ignore
+
+  publish:
+    needs: agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # the diagnosis comment, the "CI red on main" issue, the draft-spec issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: factory-diagnosis
+          path: ${{ runner.temp }}/handoff
+
+      - name: Post the diagnosis
+        run: .github/scripts/diagnose.sh publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FACTORY_HANDOFF: ${{ runner.temp }}/handoff
