@@ -28,4 +28,4 @@ patches:
           value: deployment.environment.name=staging
 images:
   - name: ghcr.io/nabiabdallah/market-rates
-    newTag: af5fbaecd03f2f881e3a8df80033246d6f05274e
+    newTag: c5bea4dd71778d4afff267e997cdc15c8d99cee5
