@@ -48,6 +48,24 @@ redact() {
 bot='github-actions[bot]'
 
 
+# job_log <job id>: the job's log on stdout, or "(no log: <why>)" and a failure. The API answers with a redirect to
+# the log's storage: if gh can't follow it, ask for the address and fetch it without sending the token there.
+job_log() {
+  local job="$1" api="${GITHUB_API_URL:-https://api.github.com}" err="$state/job-log.err"
+  local url
+  : > "$err"
+  if gh api "repos/$repo/actions/jobs/$job/logs" > "$state/job-log.raw" 2>"$err"; then cat "$state/job-log.raw"; return 0; fi
+  url="$(curl -sS --max-time 30 -o /dev/null -w '%{redirect_url}' -H "Authorization: Bearer $GH_TOKEN" \
+    -H 'Accept: application/vnd.github+json' "$api/repos/$repo/actions/jobs/$job/logs" 2>>"$err" || true)"
+  if [[ "$url" == https://* ]] && curl -sSfL --max-time 60 -o "$state/job-log.raw" "$url" 2>>"$err"; then
+    cat "$state/job-log.raw"; return 0
+  fi
+  # The reason, redacted: no credential, and no query string (a signed storage URL carries its signature there).
+  printf '(no log: %s)\n' "$(redact "$( { grep -v '^[[:space:]]*$' "$err" || true; } | tail -n 2 | tr '\n' ' ' \
+    | sed -E 's/\?[^[:space:]]*/?…/g' | cut -c1-300)")"
+  return 1
+}
+
 case "${1:-}" in
   collect)
     need GITHUB_REPOSITORY GH_TOKEN KIND
@@ -96,7 +114,18 @@ case "${1:-}" in
             "- \(.name): \([.steps[] | select(.conclusion == "failure") | .name] | join(", "))"' "$state/jobs.json"
           for job in $(jq -r '[.jobs[] | select(.conclusion == "failure") | .id][:3][]' "$state/jobs.json"); do
             printf '\n## The end of job %s'"'"'s log\n\n```\n' "$(jq -r --argjson j "$job" '.jobs[] | select(.id == $j) | .name' "$state/jobs.json")"
-            gh api "repos/$repo/actions/jobs/$job/logs" 2>/dev/null | clean 15000 || echo "(no log)"
+            if job_log "$job" > "$state/job.log"; then
+              # The error lines wherever they are (cleanup steps can push them out of the tail), then the tail.
+              # awk, not grep | head: no match is not a failure, and stopping at 40 sends no SIGPIPE upstream.
+              awk '/ERROR|FAIL|[Ee]rror:|Exception|exit code [1-9]/ { print; if (++n >= 40) exit }' "$state/job.log" > "$state/job.errors" || true
+              if [[ -s "$state/job.errors" ]]; then
+                printf 'Error lines:\n'; clean 6000 < "$state/job.errors" || true
+                printf '\n... the last lines:\n'
+              fi
+              clean 12000 < "$state/job.log" || true
+            else
+              cat "$state/job.log"
+            fi
             printf '\n```\n'
           done
           # What changed since the last green run of the same workflow on main.
