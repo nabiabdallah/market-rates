@@ -103,7 +103,7 @@ need() { local v; for v in "$@"; do [[ -n "${!v:-}" ]] || die "$v is not set"; d
 saved() { [[ -s "$state/$1" ]] || die "no '$1' from an earlier phase (run the phases in order)"; cat "$state/$1"; }
 output() { [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "$1=$2" >> "$GITHUB_OUTPUT"; }
 # secret_findings <base> <head> [report...]: one line per kind of secret found in what a run would publish: the
-# lines it adds (binary files as text), the file names, the commit messages and authors, the report. The agent ran
+# lines it adds in any of its commits (binary files as text), the file names, the commit messages and authors, the report. The agent ran
 # with the Claude credential in reach of a shell (claude-factory ADR 0040): nothing shaped like a key or token is
 # published, and no finding ever repeats the secret. Also the exact values of the credentials this job holds.
 # Best effort: an encoded or split secret passes. It fails closed: if the scan can't run, that is a finding.
@@ -116,7 +116,9 @@ secret_findings() {
   tmp="$(mktemp -d)" || { echo "the secret scan could not run"; return 0; }
   # In a hunk every line starts with + - space or \, so "diff --git" starts a file's headers and "@@" ends them:
   # an added line whose content starts with "++" is still scanned.
+  # Each commit's own diff too: a secret added and removed again is gone from the net diff, not from the history.
   if ! git diff --text --unified=0 --no-color "$base..$head" > "$tmp/diff" \
+     || ! git log --text --unified=0 --no-color -p --diff-merges=first-parent --format= "$base..$head" >> "$tmp/diff" \
      || ! git diff --name-only -z "$base..$head" | tr '\0' '\n' > "$tmp/names" \
      || ! git log --no-color --format='%an %ae %cn %ce%n%B' "$base..$head" > "$tmp/messages"; then
     rm -rf "$tmp"; echo "the secret scan could not run"; return 0
