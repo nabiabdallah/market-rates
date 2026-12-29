@@ -102,6 +102,29 @@ conf() { # conf <commit> <key>: the project's value in .github/factory.conf as c
 need() { local v; for v in "$@"; do [[ -n "${!v:-}" ]] || die "$v is not set"; done; }
 saved() { [[ -s "$state/$1" ]] || die "no '$1' from an earlier phase (run the phases in order)"; cat "$state/$1"; }
 output() { [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+# secret_findings <base> <head> [report...]: one line per kind of secret found in what a run would publish: the
+# lines it adds (binary files as text), its commit messages, its report. The agent ran with the Claude credential
+# in reach of a shell (claude-factory ADR 0040): nothing shaped like a key or token is published, and no finding
+# ever repeats the secret. Also the exact values of the credentials this job holds, if any.
+secret_findings() {
+  local base="$1" head="$2" i v val; shift 2
+  local -a kinds=("an Anthropic key" "a GitHub token" "a GitHub token" "a private key" "an AWS access key")
+  local -a res=('sk-ant-[a-z0-9]{2,10}-[A-Za-z0-9_-]{20,}' '(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}'
+                'github_pat_[A-Za-z0-9_]{50,}' '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----' 'AKIA[0-9A-Z]{16}')
+  git diff --text --unified=0 --no-color "$base..$head" | { grep -aE '^\+' || true; } | { grep -avE '^\+\+\+ ' || true; } > "$state/scan-added"
+  git log --format=%B "$base..$head" > "$state/scan-messages"
+  : > "$state/scan-report"; for f in "$@"; do [[ -f "$f" ]] && cat "$f" >> "$state/scan-report"; done
+  for i in "${!res[@]}"; do
+    if grep -aqE -- "${res[$i]}" "$state/scan-added"; then echo "${kinds[$i]} in the change"; fi
+    if grep -aqE -- "${res[$i]}" "$state/scan-messages"; then echo "${kinds[$i]} in a commit message"; fi
+    if grep -aqE -- "${res[$i]}" "$state/scan-report"; then echo "${kinds[$i]} in the report"; fi
+  done
+  for v in CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY GH_TOKEN GITHUB_TOKEN; do
+    val="${!v:-}"; (( ${#val} >= 16 )) || continue
+    if grep -aqF -- "$val" "$state/scan-added" "$state/scan-messages" "$state/scan-report"; then echo "the value of $v"; fi
+  done
+  rm -f "$state/scan-added" "$state/scan-messages" "$state/scan-report"
+}
 
 phase="${1:-}"
 [[ -n "$phase" ]] || { echo "usage: factory-run.sh resolve|tools|agent|pack|unpack|gate|publish|failed|report|chain" >&2; exit 2; }
@@ -272,6 +295,9 @@ case "$phase" in
     leftovers="$(git status --porcelain)"
     [[ -z "$leftovers" ]] || problems+=("uncommitted or untracked files left behind: $(tr '\n' ' ' <<<"$leftovers")")
     [[ -s "$state/report.md" ]] || problems+=("no hand-off report was written")
+    while IFS= read -r finding; do
+      problems+=("something shaped like a secret, not published: $finding (claude-factory ADR 0040)")
+    done < <(secret_findings "$base" HEAD "$state/report.md")
 
     if [[ "$mode" == spec ]]; then
       # A spec run adds one spec file and nothing else. It is complete, and "Approved" only with no open question.
