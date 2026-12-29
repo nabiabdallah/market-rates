@@ -44,6 +44,12 @@ soon as the first class lands in its layer.
 - Tests first. Every use case has a unit test with in-memory fakes; no Spring context in unit tests.
   `ApplicationContextTest` boots the full context to catch wiring mistakes.
 
+## Domain rules
+The checks this product's domain needs. The agents apply each line as one of their own (claude-factory ADR 0041):
+a plan that breaks one is blocked, a change that breaks one is a MUST FIX. Market rates are exact numbers, idempotency
+and logging are covered by Rules above; nothing here moves money or keeps accounts, so no profile is copied.
+- (none yet)
+
 ## Workflow
 1. Start features with `/java-pipeline:new-feature`. Every feature starts from a spec in `docs/specs/` (copy `_template.md`). No spec → draft one with `/java-pipeline:intake <idea>` and get it approved.
 2. Plan before coding; get the plan reviewed by the `java-pipeline:architect-reviewer` agent.
