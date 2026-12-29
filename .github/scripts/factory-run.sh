@@ -103,27 +103,39 @@ need() { local v; for v in "$@"; do [[ -n "${!v:-}" ]] || die "$v is not set"; d
 saved() { [[ -s "$state/$1" ]] || die "no '$1' from an earlier phase (run the phases in order)"; cat "$state/$1"; }
 output() { [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "$1=$2" >> "$GITHUB_OUTPUT"; }
 # secret_findings <base> <head> [report...]: one line per kind of secret found in what a run would publish: the
-# lines it adds (binary files as text), its commit messages, its report. The agent ran with the Claude credential
-# in reach of a shell (claude-factory ADR 0040): nothing shaped like a key or token is published, and no finding
-# ever repeats the secret. Also the exact values of the credentials this job holds, if any.
+# lines it adds (binary files as text), the file names, the commit messages and authors, the report. The agent ran
+# with the Claude credential in reach of a shell (claude-factory ADR 0040): nothing shaped like a key or token is
+# published, and no finding ever repeats the secret. Also the exact values of the credentials this job holds.
+# Best effort: an encoded or split secret passes. It fails closed: if the scan can't run, that is a finding.
 secret_findings() {
-  local base="$1" head="$2" i v val; shift 2
+  local base="$1" head="$2" i v val f tmp; shift 2
   local -a kinds=("an Anthropic key" "a GitHub token" "a GitHub token" "a private key" "an AWS access key")
   local -a res=('sk-ant-[a-z0-9]{2,10}-[A-Za-z0-9_-]{20,}' '(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}'
                 'github_pat_[A-Za-z0-9_]{50,}' '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----' 'AKIA[0-9A-Z]{16}')
-  git diff --text --unified=0 --no-color "$base..$head" | { grep -aE '^\+' || true; } | { grep -avE '^\+\+\+ ' || true; } > "$state/scan-added"
-  git log --format=%B "$base..$head" > "$state/scan-messages"
-  : > "$state/scan-report"; for f in "$@"; do [[ -f "$f" ]] && cat "$f" >> "$state/scan-report"; done
-  for i in "${!res[@]}"; do
-    if grep -aqE -- "${res[$i]}" "$state/scan-added"; then echo "${kinds[$i]} in the change"; fi
-    if grep -aqE -- "${res[$i]}" "$state/scan-messages"; then echo "${kinds[$i]} in a commit message"; fi
-    if grep -aqE -- "${res[$i]}" "$state/scan-report"; then echo "${kinds[$i]} in the report"; fi
-  done
-  for v in CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY GH_TOKEN GITHUB_TOKEN; do
-    val="${!v:-}"; (( ${#val} >= 16 )) || continue
-    if grep -aqF -- "$val" "$state/scan-added" "$state/scan-messages" "$state/scan-report"; then echo "the value of $v"; fi
-  done
-  rm -f "$state/scan-added" "$state/scan-messages" "$state/scan-report"
+  # Outside the run's state, which is handed between jobs: these files may hold the secret.
+  tmp="$(mktemp -d)" || { echo "the secret scan could not run"; return 0; }
+  # In a hunk every line starts with + - space or \, so "diff --git" starts a file's headers and "@@" ends them:
+  # an added line whose content starts with "++" is still scanned.
+  if ! git diff --text --unified=0 --no-color "$base..$head" > "$tmp/diff" \
+     || ! git diff --name-only -z "$base..$head" | tr '\0' '\n' > "$tmp/names" \
+     || ! git log --no-color --format='%an %ae %cn %ce%n%B' "$base..$head" > "$tmp/messages"; then
+    rm -rf "$tmp"; echo "the secret scan could not run"; return 0
+  fi
+  awk '/^diff --git /{h=1; next} /^@@ /{h=0; next} !h && /^\+/' "$tmp/diff" > "$tmp/added"
+  cat "$tmp/names" >> "$tmp/added"
+  : > "$tmp/report"; for f in "$@"; do if [[ -f "$f" ]]; then cat "$f" >> "$tmp/report"; fi; done
+  {
+    for i in "${!res[@]}"; do
+      if grep -aqE -- "${res[$i]}" "$tmp/added"; then echo "${kinds[$i]} in the change"; fi
+      if grep -aqE -- "${res[$i]}" "$tmp/messages"; then echo "${kinds[$i]} in a commit message"; fi
+      if grep -aqE -- "${res[$i]}" "$tmp/report"; then echo "${kinds[$i]} in the report"; fi
+    done
+    for v in CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY GH_TOKEN GITHUB_TOKEN; do
+      val="${!v:-}"; (( ${#val} >= 16 )) || continue
+      if grep -aqF -- "$val" "$tmp/added" "$tmp/messages" "$tmp/report"; then echo "the value of $v"; fi
+    done
+  } | sort -u
+  rm -rf "$tmp"
 }
 
 phase="${1:-}"
@@ -295,9 +307,10 @@ case "$phase" in
     leftovers="$(git status --porcelain)"
     [[ -z "$leftovers" ]] || problems+=("uncommitted or untracked files left behind: $(tr '\n' ' ' <<<"$leftovers")")
     [[ -s "$state/report.md" ]] || problems+=("no hand-off report was written")
+    findings="$(secret_findings "$base" HEAD "$state/report.md")" || findings="the secret scan could not run"
     while IFS= read -r finding; do
-      problems+=("something shaped like a secret, not published: $finding (claude-factory ADR 0040)")
-    done < <(secret_findings "$base" HEAD "$state/report.md")
+      [[ -z "$finding" ]] || problems+=("something shaped like a secret, not published: $finding (claude-factory ADR 0040)")
+    done <<<"$findings"
 
     if [[ "$mode" == spec ]]; then
       # A spec run adds one spec file and nothing else. It is complete, and "Approved" only with no open question.
